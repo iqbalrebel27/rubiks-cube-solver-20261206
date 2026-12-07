@@ -456,10 +456,12 @@ function buildPruningTables(): void {
 
 class BudgetOut extends Error {}
 class StopSearch extends Error {}
+const ABORT = new BudgetOut();
 
 interface SearchCtx {
   nodes: number;
   cap: number;
+  deadline: number; // throw when nodes passes this: min(cap, lastImprove + stale)
   best: number;
   bestMoves: number[];
   start: Cubie; // cubie of the frame currently being searched
@@ -469,11 +471,13 @@ interface SearchCtx {
   lastImprove: number; // ctx.nodes at the last improvement (0 = none yet)
 }
 
-function tick(ctx: SearchCtx): void {
-  ++ctx.nodes;
-  if (ctx.nodes > ctx.cap) throw new BudgetOut();
+function refreshDeadline(ctx: SearchCtx): void {
   const stale = ctx.lastImprove > 0 ? ctx.staleAfter : ctx.staleBefore;
-  if (ctx.nodes - ctx.lastImprove > stale) throw new StopSearch();
+  ctx.deadline = Math.min(ctx.cap, ctx.lastImprove + stale);
+}
+
+function tick(ctx: SearchCtx): void {
+  if (++ctx.nodes > ctx.deadline) throw ABORT;
 }
 
 // --- phase 2: IDA* over the G1-preserving moves, optimal up to `limit` -----
@@ -481,17 +485,22 @@ const p2Path: number[] = [];
 
 function dfs2(ctx: SearchCtx, g: number, bound: number, cp: number, ep: number, sp: number, prevFace: number): number {
   tick(ctx);
-  const h = Math.max(distCP[cp * 24 + sp], distEP[ep * 24 + sp]);
-  if (g + h > bound) return -1;
-  if (h === 0) return g;
+  const hCP = distCP[cp * 24 + sp];
+  if (g + hCP > bound) return -1;
+  const hEP = distEP[ep * 24 + sp];
+  if (g + hEP > bound) return -1;
+  if (hCP === 0 && hEP === 0) return g;
+  const cb = cp * 10;
+  const eb = ep * 10;
+  const sb2 = sp * 10;
   for (let k = 0; k < 10; k++) {
     const m = P2_MOVES[k];
-    const face = Math.floor(m / 3);
+    const face = (m / 3) | 0;
     if (face === prevFace) continue;
     if (prevFace >= 0 && face % 3 === prevFace % 3 && face < prevFace) continue;
     p2Path[g] = m;
     const r = dfs2(ctx, g + 1, bound,
-      cpMove[cp * 10 + k], epMove[ep * 10 + k], spMove[sp * 10 + k], face);
+      cpMove[cb + k], epMove[eb + k], spMove[sb2 + k], face);
     if (r >= 0) return r;
   }
   return -1;
@@ -509,6 +518,21 @@ function phase2Optimal(ctx: SearchCtx, cp: number, ep: number, sp: number, limit
 
 // --- phase 1: enumerate every G1 tail of exact length d1 --------------------
 const p1Path: number[] = [];
+let MOVE_ORDER: number[] = Array.from({ length: 18 }, (_, i) => i);
+function setOrder(spec: string): void {
+  if (spec === 'id') { MOVE_ORDER = Array.from({ length: 18 }, (_, i) => i); return; }
+  if (spec === 'rev') { MOVE_ORDER = Array.from({ length: 18 }, (_, i) => 17 - i); return; }
+  const m = /^lcg(\d+)$/.exec(spec);
+  if (m) {
+    let seed = Number(m[1]) >>> 0;
+    const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+    const a = Array.from({ length: 18 }, (_, i) => i);
+    for (let i = 17; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+    MOVE_ORDER = a;
+    return;
+  }
+  throw new Error('bad order spec ' + spec);
+}
 
 function processTail(ctx: SearchCtx, d1: number): void {
   // Replay the phase-1 path on the frame's cubie to get phase-2 coordinates.
@@ -533,7 +557,8 @@ function processTail(ctx: SearchCtx, d1: number): void {
     ctx.best = d1 + got;
     ctx.bestMoves = p1Path.slice(0, d1).concat(p2Path.slice(0, got));
     ctx.lastImprove = ctx.nodes;
-    if (ctx.stopAt > 0 && ctx.best <= ctx.stopAt) throw new StopSearch();
+    refreshDeadline(ctx);
+    if (ctx.stopAt > 0 && ctx.best <= ctx.stopAt) throw ABORT;
   }
 }
 
@@ -543,21 +568,22 @@ function dfs1(ctx: SearchCtx, depth: number, twist: number, flip: number, slice:
     if (twist === 0 && flip === 0 && slice === SLICE_GOAL) processTail(ctx, p1Path.length);
     return;
   }
-  const h = Math.max(
-    distTF[twist * 2048 + flip],
-    distTS[twist * 495 + slice],
-    distFS[flip * 495 + slice],
-  );
-  if (h > depth) return;
+  if (distTF[twist * 2048 + flip] > depth) return;
+  if (distTS[twist * 495 + slice] > depth) return;
+  if (distFS[flip * 495 + slice] > depth) return;
   const at = p1Path.length;
-  for (let m = 0; m < 18; m++) {
-    const face = Math.floor(m / 3);
+  const tb = twist * 18;
+  const fb = flip * 18;
+  const sb = slice * 18;
+  for (let oi = 0; oi < 18; oi++) {
+    const m = MOVE_ORDER[oi];
+    const face = (m / 3) | 0;
     if (face === prevFace) continue;
     if (prevFace >= 0 && face % 3 === prevFace % 3 && face < prevFace) continue;
     p1Path[at] = m;
     p1Path.length = at + 1;
     dfs1(ctx, depth - 1,
-      twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], face);
+      twistMove[tb + m], flipMove[fb + m], sliceMove[sb + m], face);
   }
   p1Path.length = at;
 }
@@ -565,6 +591,7 @@ function dfs1(ctx: SearchCtx, depth: number, twist: number, flip: number, slice:
 /** Run the two-phase search in one frame, sharing the incumbent via ctx. */
 function searchFrame(ctx: SearchCtx, cap: number, minD1: number, maxD1: number): void {
   ctx.cap = ctx.nodes + cap;
+  refreshDeadline(ctx);
   const twist = twistOf(ctx.start.co);
   const flip = flipOf(ctx.start.eo);
   const slice = sliceCoordOf(ctx.start.ep);
@@ -636,15 +663,20 @@ const FRAMES: { rot: Rotation | null; inv: boolean }[] = [
 // depth <= 11 — every practice-set win of the plain two-phase search sits
 // in those layers and is found within the first few million nodes of its
 // frame. Phase B then deepens ONLY the depth-13 layer of the FB frame for
-// cubes still at 19+: some cubes decompose as 13 + short phase 2 there,
-// which a depth-12 cap can never see. Phase B aborts a frame as soon as
-// the incumbent reaches 18 or the search goes stale (no improvement for
-// STALE_LIMIT nodes), which keeps dry frames cheap.
-const CAP_A_FRAME0 = 6_500_000;
+// cubes still at 20+, each candidate with its own deterministic move
+// order: the depth-13 layer is far too large to exhaust, so WHICH tails
+// are visited first decides what is found, and different fixed orders
+// find different decompositions. Phase C is a snapshot round over the
+// cubes still at 19: short depth-13 probes in the two inverted rotation
+// frames under a permuted move order — some cubes only decompose as
+// 13 + 5 in an inverted frame. Every phase aborts on its node budget or
+// when the incumbent reaches the phase target, which keeps dry probes
+// cheap.
+const CAP_A_FRAME0 = 5_600_000;
 const CAP_A_FRAME = 3_000_000;
 const CAP_LAYER13 = 85_000_000;
-const STALE_BEFORE = 80_000_000; // layer-13 wins arrive late: 33-75M nodes in
-const STALE_AFTER = 45_000_000;  // i003: (13,6) at 35M, (13,5) at 74M
+const STALE_BEFORE = 80_000_000; // layer-13 wins can arrive late
+const STALE_AFTER = 45_000_000;
 const PHASE_B_GLOBAL_LIMIT = 235_000_000; // skip phase B starts beyond this
 const GLOBAL_NODE_BUDGET = 260_000_000;   // hard ceiling over the whole run
 
@@ -658,7 +690,7 @@ function createSearch(facelets: string): CubeSearch {
     rot: f.rot, inv: f.inv, cubie: frameCubie(facelets, f.rot, f.inv),
   }));
   const ctx: SearchCtx = {
-    nodes: 0, cap: 0, best: Infinity, bestMoves: [], start: frames[0].cubie,
+    nodes: 0, cap: 0, deadline: Infinity, best: Infinity, bestMoves: [], start: frames[0].cubie,
     stopAt: 0, staleBefore: Infinity, staleAfter: Infinity, lastImprove: 0,
   };
   return { frames, ctx };
@@ -669,9 +701,11 @@ function runFrame(cs: CubeSearch, fi: number, cap: number, minD1: number, maxD1:
   const frame = cs.frames[fi];
   const before = cs.ctx.best;
   const local: SearchCtx = {
-    nodes: 0, cap: 0, best: cs.ctx.best, bestMoves: cs.ctx.bestMoves, start: frame.cubie,
+    nodes: 0, cap: 0, deadline: Infinity, best: cs.ctx.best, bestMoves: cs.ctx.bestMoves, start: frame.cubie,
     stopAt, staleBefore, staleAfter, lastImprove: 0,
   };
+  const impLog: string[] = [];
+  const origBest = local.best;
   searchFrame(local, cap, minD1, maxD1);
   cs.ctx.nodes += local.nodes;
   if (local.best < before) {
@@ -683,14 +717,40 @@ function runFrame(cs: CubeSearch, fi: number, cap: number, minD1: number, maxD1:
 function phaseA(cs: CubeSearch): void {
   runFrame(cs, 0, CAP_A_FRAME0, 0, 12, 0, Infinity, Infinity);
   for (let fi = 1; fi < 6; fi++) {
-    if (cs.ctx.best <= 17) break;
+    if (cs.ctx.best <= 18) break;
     runFrame(cs, fi, CAP_A_FRAME, 0, 11, 0, Infinity, Infinity);
   }
 }
 
-function phaseB(cs: CubeSearch, cap: number): void {
+// Per-rank Phase B plans: (move order, node cap, staleBefore, staleAfter).
+const PHASE_B_PLANS: { order: string; cap: number; sb: number; sa: number }[] = [
+  { order: 'lcg2', cap: 20_000_000, sb: Infinity, sa: Infinity },
+  { order: 'rev', cap: 30_000_000, sb: Infinity, sa: Infinity },
+  { order: 'id', cap: CAP_LAYER13, sb: STALE_BEFORE, sa: 8_000_000 },
+];
+
+function phaseB(cs: CubeSearch, rank: number): void {
   // FB frame (index 4), depth-13 layer only.
-  runFrame(cs, 4, cap, 13, 13, 18, STALE_BEFORE, STALE_AFTER);
+  const plan = PHASE_B_PLANS[Math.min(rank, PHASE_B_PLANS.length - 1)];
+  setOrder(plan.order);
+  runFrame(cs, 4, plan.cap, 13, 13, 18, plan.sb, plan.sa);
+  setOrder('id');
+}
+
+// Phase C: snapshot probes for cubes still at 19. Each probe is a short
+// depth-13 enumeration in one inverted rotation frame under the permuted
+// order; a probe stops the moment the cube reaches 18.
+const PHASE_C_PROBES: { fi: number; order: string }[] = [
+  { fi: 5, order: 'lcg1' },
+  { fi: 3, order: 'lcg1' },
+];
+const PHASE_C_CAP = 5_000_000;
+const PHASE_C_GLOBAL_LIMIT = 205_000_000; // stop starting probes beyond this
+
+function phaseCProbe(cs: CubeSearch, probe: { fi: number; order: string }): void {
+  setOrder(probe.order);
+  runFrame(cs, probe.fi, PHASE_C_CAP, 13, 13, 18, Infinity, Infinity);
+  setOrder('id');
 }
 
 // ---------------------------------------------------------------------------
@@ -724,13 +784,30 @@ function main(): void {
       const d = (searches.get(b) as CubeSearch).ctx.best - (searches.get(a) as CubeSearch).ctx.best;
       return d !== 0 ? d : a < b ? -1 : 1;
     });
+  let rank = 0;
   for (const id of candidates) {
     if (global.nodes > PHASE_B_GLOBAL_LIMIT) break;
     const cs = searches.get(id) as CubeSearch;
-    const cap = Math.min(CAP_LAYER13, Math.max(30_000_000, GLOBAL_NODE_BUDGET - global.nodes));
-    phaseB(cs, cap);
+    phaseB(cs, rank++);
     global.nodes += cs.ctx.nodes;
     cs.ctx.nodes = 0;
+  }
+  // Phase C: snapshot of the cubes still at 19, longest first (id order on ties).
+  const cCandidates = ids
+    .filter((id) => (searches.get(id) as CubeSearch).ctx.best === 19)
+    .sort();
+  for (const probe of PHASE_C_PROBES) {
+    let spent = false;
+    for (const id of cCandidates) {
+      if (global.nodes > PHASE_C_GLOBAL_LIMIT) break;
+      const cs = searches.get(id) as CubeSearch;
+      if (cs.ctx.best <= 18) continue;
+      phaseCProbe(cs, probe);
+      global.nodes += cs.ctx.nodes;
+      cs.ctx.nodes = 0;
+      spent = true;
+    }
+    if (!spent) break;
   }
   for (const id of ids) {
     const cs = searches.get(id) as CubeSearch;
